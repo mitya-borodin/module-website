@@ -12,7 +12,7 @@ permissions:
 jobs:
   check:
     # Чужой fork не должен исполнять код на доверенном self-hosted runner.
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: self-hosted
     steps:
       - uses: actions/checkout@v6
@@ -29,6 +29,8 @@ jobs:
         run: yarn build
 
   build:
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     runs-on: self-hosted
     needs: check
     permissions:
@@ -55,42 +57,49 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish tested image
+        id: publish
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         run: |
           docker push ghcr.io/mitya-borodin/module-website:${{ github.sha }}
           docker tag ghcr.io/mitya-borodin/module-website:${{ github.sha }} ghcr.io/mitya-borodin/module-website:latest
           docker push ghcr.io/mitya-borodin/module-website:latest
+          digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' ghcr.io/mitya-borodin/module-website:"$GITHUB_SHA" | awk -F@ '$1=="ghcr.io/mitya-borodin/module-website" {print $2}')
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-  deploy:
-    runs-on: self-hosted
+  release:
+    name: deploy-ritmod-website
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    concurrency:
-      group: module-website-production
-      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    environment: personal
     permissions:
       contents: read
-      packages: read
+    concurrency:
+      group: deploy-ritmod-website
+      cancel-in-progress: false
     steps:
-      - name: Deploy website container
-        uses: D3rHase/ssh-command-action@v0.3.1
+      - uses: actions/checkout@v6
         with:
-          host: ${{ secrets.SSH_HOST }}
-          user: ${{ secrets.SSH_USER }}
-          host_fingerprint: ${{ secrets.HOST_FINGERPRINT }}
-          private_key: ${{ secrets.SSH_PRIVATE_KEY }}
-          # Action передаёт COMMAND через word splitting; нужны явные разделители.
-          command: |
-            set -eu;
-            export GITHUB_SHA='${{ github.sha }}';
-            cd '${{ secrets.PROJECT_FOLDER }}';
-            test -z "$(git status --porcelain)";
-            git fetch origin "$GITHUB_SHA";
-            git checkout --detach "$GITHUB_SHA";
-            docker network inspect module_cloud_network >/dev/null;
-            DOCKER_CONFIG=$(mktemp -d);
-            export DOCKER_CONFIG;
-            trap 'rm -rf "$DOCKER_CONFIG"' EXIT;
-            printf '%s\n' '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io --username '${{ github.actor }}' --password-stdin;
-            docker compose pull module_website;
-            docker compose up -d --no-deps --wait --wait-timeout 120 module_website;
+          ref: master
+          persist-credentials: false
+      - name: Verify revision and request one service
+        shell: bash
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          SSH_HOST: ${{ secrets.PERSONAL_HOST }}
+          KNOWN_HOSTS: ${{ secrets.PERSONAL_KNOWN_HOSTS }}
+          DEPLOY_KEY: ${{ secrets.PERSONAL_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]] || { echo "Superseded by newer master"; exit 0; }
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          request="deploy $DIGEST"
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -f "$dir/key" "$dir/known"; rmdir "$dir"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$dir/known"
+          ssh -T -F /dev/null -i "$dir/key" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known" \
+            -o ConnectTimeout=10 "root@$SSH_HOST" "$request"

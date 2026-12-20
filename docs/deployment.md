@@ -19,7 +19,7 @@ secrets/runner или прежних cloud routes. Ниже сохранены �
 
 - [`Dockerfile`](../Dockerfile): Node 24 + Yarn 1.22.22, frozen lockfile, `yarn build`,
   затем только `dist/` и [`nginx.conf`](../nginx.conf) в Nginx на порту `3000`.
-- [`docker-compose.yml`](../docker-compose.yml): отдельный `module_website`, image
+- [`docker-compose.yml`](../docker-compose.yml): прежний запуск `module_website`, image
   `ghcr.io/mitya-borodin/module-website:${GITHUB_SHA}`, внешняя сеть `module_cloud_network`.
   Порты host не публикуются; общим `80/443` владеет ingress облака.
 - Astro формирует canonical для `https://ritmod.ru`. `www` перенаправляет на корневой домен.
@@ -31,68 +31,30 @@ secrets/runner или прежних cloud routes. Ниже сохранены �
 
 ## GitHub Actions
 
-[`main.yml`](../.github/workflows/main.yml) повторяет принятую цепочку webapp:
-проверка → Docker build → GHCR → SSH/Compose. Используется self-hosted runner с Node,
+[`main.yml`](../.github/workflows/main.yml) выполняет проверку, Docker build и публикацию в GHCR. Используется self-hosted runner с Node,
 Docker/Buildx, shell и curl; pull request из чужого fork на нём не выполняется.
 
 1. Push в `master` и PR в `master`: frozen install, `yarn build`.
 2. Сборка `linux/amd64` соответствует проверенной архитектуре сервера. Образ загружается
    в локальный Docker runner и проходит [`test-container.sh`](../scripts/test-container.sh).
 3. Только push в `master`: публикация проверенного SHA-tag и `latest`.
-4. Deploy получает именно этот SHA; remote checkout должен быть чистым. Compose обновляет
-   только website и ждёт healthy до 120 секунд. Общий stack не останавливается,
-   глобальная очистка Docker не выполняется. Автоматического rollback нет.
+4. Отдельный release управляет только сайтом Ritmod.
 
-Нужны repository secrets:
-
-| Secret | Назначение |
-| --- | --- |
-| `SSH_HOST` | Адрес существующего Docker host |
-| `SSH_USER` | Пользователь SSH с правами на Docker и checkout |
-| `SSH_PRIVATE_KEY` | Полный приватный deploy-ключ без passphrase; public key установлен у SSH-пользователя |
-| `HOST_FINGERPRINT` | Строка или строки `known_hosts` для SSH host, включая host, тип и публичный ключ; не `SHA256:…` |
-| `PROJECT_FOLDER` | Отдельный чистый checkout `module-website` на сервере |
-
-Secrets добавляются в репозитории website: **Settings → Secrets and variables → Actions →
-Secrets → New repository secret**. Раздел Variables текущим workflow не используется.
-`GITHUB_SHA` задаётся workflow автоматически, отдельно сохранять его не нужно.
-
-Особенность `D3rHase/ssh-command-action@v0.3.1` подтверждена по
-[entrypoint.sh](https://raw.githubusercontent.com/D3rHase/ssh-command-action/v0.3.1/entrypoint.sh)
-9 октября 2026 года: значение `HOST_FINGERPRINT` записывается прямо в `known_hosts`.
-Его README предлагает SHA256 fingerprint, что расходится с реализацией данной версии.
-Для уже проверенного SSH host взять строки можно через
-`ssh-keygen -F <SSH_HOST>` без строк-комментариев; hashed host entries также подходят.
-Приватный ключ целиком, с BEGIN/END-строками и переводами строк, вводится только в GitHub secret.
-
-Та же версия action передаёт COMMAND через shell word splitting: перенос строки не разделяет
-remote-команды. Поэтому каждая команда в workflow заканчивается `;`; это проверено локальной
-эмуляцией способа передачи без SSH, реальных ключей или GitHub mutations.
-
-`GITHUB_TOKEN` предоставляет Actions; build job имеет `packages: write`, deploy —
-`packages: read`. Для GHCR создаётся временный Docker config и удаляется после deploy.
-Доступ host к Git origin необходимо настроить при первичной подготовке checkout.
+После успешной сборки push в `master` автоматически запрашивает выпуск по SHA-256.
+При сбое запуска или проверки готовности автоматически возвращается прежний контейнер.
+Для исправления уже выпущенной версии отправьте `git revert` в `master`.
+В окружении personal нужны PERSONAL_HOST, PERSONAL_KNOWN_HOSTS и отдельный
+PERSONAL_DEPLOY_KEY. На хосте ключ привязан к одному сервису. Общую процедуру
+устанавливает keenetic-tools (OPS-087).
 
 ## Первый запуск
 
-1. Подготовить отдельный checkout website на том же сервере и указанные secrets.
-2. Опубликовать website image штатным CI; он должен запуститься в уже существующей
-   `module_cloud_network` и стать healthy.
-3. Применить изменения ingress из `module-cloud`: отдельный service config и общий
-   сертификат для `module-cloud.ru`, `ritmod.ru`, `www.ritmod.ru`. Предварительно проверить
-   публичные A/AAAA обоих новых имён и доступность HTTP-01 на `80`.
-4. В checkout облака после получения подготовленных файлов пересобрать и пересоздать
-   **только** ingress: `docker compose up -d --build --no-deps module_cloud_nginx`.
-   Сохранить действующее окружение облачного проекта, включая его `GITHUB_SHA`.
-5. Проверить сертификат/SAN, `https://ritmod.ru/`, `/software/`, `/ru/docs/`, вложенную
-   страницу и asset; неизвестный URL и `/api/health/alive` должны дать `404`, `www` — `301`.
-   Отдельно проверить старые маршруты `module-cloud.ru`.
-
-Ingress допускает временное отсутствие `module_website`: тогда website возвращает `502`,
-но конфигурация облака продолжает загружаться. Docker DNS перечитывается с TTL 5 секунд.
-Сертификат общий: доступность HTTP-01 всех трёх имён нужна при выпуске/обновлении.
-Существующий certbot loop ingress повторяется раз в десять дней; после неудачного первого
-выпуска нужно устранить причину и повторить запуск ingress, не ждать этого интервала.
+Подготовить сеть personal-ritmod и общий Caddy через процедуру Personal.
+Контейнер ritmod-website, сетевой псевдоним module_website, порт 3000. До смены DNS проверить сертификат обоих
+имён, корень сайта, /software/, /ru/docs/, вложенную страницу и статический ресурс.
+Неизвестный URL и /api/health/alive должны дать 404, www — 301. Проверить работу
+остальных сайтов. Продление TLS и переключение DNS описаны в keenetic-tools,
+в infrastructure/personal/README.md. Старый Compose не используется для этого выпуска.
 
 ## Локальные проверки
 
